@@ -1,0 +1,31 @@
+name: LSA64 extractor binary bridge (isolated audit)
+on:
+  push:
+    branches: [lsa64-extractor-audit-20261201]
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Collect public model binaries and pinned runtime
+        run: |
+          set -euo pipefail
+          mkdir -p bridge/models bridge/wheels
+          cp models/{hand_landmarker,pose_landmarker_full,face_landmarker}.task bridge/models/
+          python -m pip download --only-binary=:all: --no-deps mediapipe==0.10.32 -d bridge/wheels
+          echo '4b0941fbbbce41862f13cb1850c4878c13dbc62cd5e81e74880051b7a20ce3b6  bridge/wheels/mediapipe-0.10.32-py3-none-manylinux_2_28_x86_64.whl' | sha256sum -c
+          (cd bridge && sha256sum models/*.task wheels/*.whl > SHA256SUMS)
+          cat bridge/SHA256SUMS
+      - name: Export only public dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-extractor-public-binaries
+          path: bridge/
+          retention-days: 1
+          if-no-files-found: error
