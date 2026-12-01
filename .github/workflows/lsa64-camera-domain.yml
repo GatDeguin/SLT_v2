@@ -1,0 +1,107 @@
+name: LSA64 camera-domain development data
+on:
+  push:
+    branches: [lsa64-camera-domain-train-20261201]
+permissions:
+  contents: read
+jobs:
+  camera-domain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install public runtime
+        run: |
+          pip -q install mediapipe==0.10.32 opencv-python-headless==4.11.0.86 gdown==5.2.0
+          echo 'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1  models/hand_landmarker.task' | sha256sum -c
+          echo '4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad  models/pose_landmarker_full.task' | sha256sum -c
+      - name: Collect original RGB for disjoint development signers
+        run: |
+          timeout 200s gdown 1C7k_m2m4n5VzI4lljMoezc-uowDEgIUh -O lsa64_raw.zip
+          mkdir -p out
+          cat > /tmp/extract.py <<'PY'
+          import os
+          os.environ.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
+          import cv2, mediapipe as mp, numpy as np, pathlib, hashlib, zipfile, json, concurrent.futures as cf, tempfile, itertools
+          cv2.setNumThreads(1)
+          ROOT=pathlib.Path.cwd()
+          V=mp.tasks.vision; B=mp.tasks.BaseOptions
+          IDS=[f'{c:03}_{s:03}_001' for s in (1,4,7,8) for c in range(1,65)]
+          def bind(p,valid,hs,aspect):
+              o=np.zeros((2,21,2),np.float32);m=np.zeros((2,21),bool);n=len(hs)
+              if not n or n>2 or not valid[[11,12]].all():return o,m
+              metric=np.array([aspect,1.],np.float32);span=np.linalg.norm((p[11]-p[12])*metric)
+              if not np.isfinite(span) or span<1e-6:return o,m
+              cost=np.full((n,2),np.inf)
+              for j,h in enumerate(hs):
+                  if h.shape!=(21,2) or not np.isfinite(h).all():continue
+                  for k,w in enumerate([15,16]):
+                      if valid[w]:cost[j,k]=np.linalg.norm((h[0]-p[w])*metric)/span
+              c=[]
+              for a in itertools.product((-1,0,1),repeat=n):
+                  ss=[k for k in a if k>=0]
+                  if len(set(ss))!=len(ss) or any(cost[j,k]>.65 for j,k in enumerate(a) if k>=0):continue
+                  c.append((len(ss),sum(cost[j,k] for j,k in enumerate(a) if k>=0),a))
+              top=sorted((r for r in c if r[0]==max(q[0] for q in c)),key=lambda r:r[1]);best=top[0]
+              for j,k in enumerate(best[2]):
+                  if k>=0 and min((q[1] for q in top if q[2][j]!=k),default=np.inf)-best[1]>=.10:o[k]=hs[j];m[k]=True
+              return o,m
+          def task(item):
+              i,name=item
+              try:
+                  with zipfile.ZipFile(ROOT/'lsa64_raw.zip') as z:b=z.read(name)
+                  sha=hashlib.sha256(b).hexdigest()
+                  with tempfile.TemporaryDirectory() as td:
+                      p=pathlib.Path(td)/('clip'+pathlib.Path(name).suffix);p.write_bytes(b)
+                      cap=cv2.VideoCapture(str(p));fps=cap.get(cv2.CAP_PROP_FPS)
+                      assert cap.isOpened() and np.isfinite(fps) and fps>0
+                      x=[];m=[];idx=0;next_time=0.
+                      try:
+                          with V.PoseLandmarker.create_from_options(V.PoseLandmarkerOptions(base_options=B(model_asset_path=str(ROOT/'models/pose_landmarker_full.task')),running_mode=V.RunningMode.VIDEO,num_poses=1)) as pe, V.HandLandmarker.create_from_options(V.HandLandmarkerOptions(base_options=B(model_asset_path=str(ROOT/'models/hand_landmarker.task')),running_mode=V.RunningMode.VIDEO,num_hands=2)) as he:
+                              while True:
+                                  ok,im=cap.read()
+                                  if not ok:break
+                                  t=idx/fps;idx+=1
+                                  if t+1e-9<next_time:continue
+                                  next_time=(int(t*15+1e-9)+1)/15
+                                  h,w=im.shape[:2];scale=min(1,960/max(h,w))
+                                  if scale<1:im=cv2.resize(im,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA)
+                                  rgb=np.ascontiguousarray(cv2.cvtColor(im,cv2.COLOR_BGR2RGB));image=mp.Image(image_format=mp.ImageFormat.SRGB,data=rgb);ms=round(len(x)*1000/15)
+                                  pp=pe.detect_for_video(image,ms);hh=he.detect_for_video(image,ms)
+                                  pose=np.zeros((33,2),np.float32);valid=np.zeros(33,bool)
+                                  if pp.pose_landmarks:
+                                      pts=pp.pose_landmarks[0];pose=np.array([[k.x,k.y] for k in pts],np.float32);valid=np.isfinite(pose).all(1)&np.array([(k.visibility if k.visibility is not None else 0)>=.5 and (k.presence if k.presence is not None else 0)>=.5 for k in pts]);pose=np.where(valid[:,None],pose,0)
+                                  hs=[np.array([[k.x,k.y] for k in a],np.float32) for a in hh.hand_landmarks];hand,hmask=bind(pose,valid,hs,rgb.shape[1]/rgb.shape[0]);x.append(np.concatenate([pose,hand.reshape(42,2)]));m.append(np.concatenate([valid,hmask.reshape(42)]))
+                                  assert len(x)<=150
+                      finally:cap.release()
+                  assert len(x)>=12
+                  np.savez_compressed(ROOT/'out'/f'{i}.npz',xy=np.asarray(x),mask=np.asarray(m))
+                  return i,{'member':name,'sha256':sha,'frames':len(x),'hand_frames':int(np.asarray(m)[:,33:].any(1).sum())}
+              except Exception as e:return i,{'error':str(e)}
+          if __name__=='__main__':
+              assert mp.__version__=='0.10.32'
+              with zipfile.ZipFile('lsa64_raw.zip') as z:
+                  found={}
+                  for name in z.namelist():
+                      p=pathlib.PurePosixPath(name)
+                      if p.stem in IDS and p.suffix.lower() in ('.mp4','.avi','.mov','.m4v'):
+                          assert p.stem not in found;found[p.stem]=name
+              assert set(found)==set(IDS),(len(found),len(IDS))
+              rows={}
+              with cf.ProcessPoolExecutor(max_workers=2) as ex:
+                  for i,r in ex.map(task,sorted(found.items())):
+                      rows[i]=r
+                      if len(rows)%16==0:print('Processed',len(rows),'of',len(IDS),flush=True)
+              (ROOT/'out/manifest.json').write_text(json.dumps({'source':'https://facundoq.github.io/datasets/lsa64/','citation':'Ronchetti et al., LSA64: An Argentinian Sign Language Dataset, CACIC 2016','license':'CC BY-NC-SA 4.0','extractor':'V5 0.10.32; 15 Hz; 960px maximum; body33+left21+right21; fixed mask and hand assignment','train_signers':[1,4],'development_signers':[7,8],'excluded':[9,10],'rows':rows},indent=2))
+              print('Success',sum('error' not in r for r in rows.values()),'of',len(IDS),flush=True)
+          PY
+          python /tmp/extract.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-camera-domain-256
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
