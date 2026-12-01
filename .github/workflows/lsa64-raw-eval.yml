@@ -1,0 +1,42 @@
+name: Original LSA64 RGB evaluation subset (research only)
+on:
+  push:
+    branches: [lsa64-raw-eval-20261201]
+permissions:
+  contents: read
+jobs:
+  raw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Retrieve original corpus and export only frozen subset
+        run: |
+          pip -q install gdown==5.2.0
+          timeout 200s gdown 1C7k_m2m4n5VzI4lljMoezc-uowDEgIUh -O lsa64_raw.zip
+          python - <<'PY'
+          import hashlib,json,zipfile,pathlib,re
+          wanted={f'{c:03}_{s:03}_003' for s in (9,10) for c in (2,12,16,22,31,36,56,59)}
+          d=pathlib.Path('raw_panel');d.mkdir(); found={}
+          with zipfile.ZipFile('lsa64_raw.zip') as z:
+              for member in z.namelist():
+                  p=pathlib.PurePosixPath(member)
+                  if p.suffix.lower() not in ('.mp4','.avi','.mov','.m4v') or p.stem not in wanted:continue
+                  if p.stem in found:raise ValueError('duplicate '+p.stem)
+                  b=z.read(member)
+                  assert 0<len(b)<50_000_000
+                  name=p.stem+p.suffix.lower()
+                  (d/name).write_bytes(b)
+                  found[p.stem]={'filename':name,'member':member,'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+          manifest={'source':'LSA64 original raw archive','source_url':'https://facundoq.github.io/datasets/lsa64/','download_id':'1C7k_m2m4n5VzI4lljMoezc-uowDEgIUh','license':'CC BY-NC-SA 4.0','citation':'Ronchetti et al., LSA64: An Argentinian Sign Language Dataset, CACIC 2016','requested':sorted(wanted),'found':found}
+          (d/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          print('Matched',len(found),'of',len(wanted))
+          assert len(found)==len(wanted)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-original-rgb-panel-16
+          path: raw_panel/
+          retention-days: 1
