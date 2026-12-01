@@ -1,0 +1,81 @@
+name: LSA64 labelled evaluation data (research only)
+on:
+  push:
+    branches: [lsa64-labeled-eval-20261201]
+permissions:
+  contents: read
+jobs:
+  poses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Retrieve pinned third-party poses, verify Git blob hashes
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request as u, hashlib, json, pathlib, re
+          rev='3d96957e4931dede612558a0712c47e7f507357a'
+          repo='Iann7/LSA64DNN'
+          def get(url):
+              req=u.Request(url,headers={'User-Agent':'LSA64-research'})
+              with u.urlopen(req,timeout=20) as r:return r.read()
+          tree=json.loads(get('https://api.github.com/repos/'+repo+'/git/trees/'+rev+'?recursive=1'))
+          assert not tree.get('truncated',True)
+          blobs={pathlib.Path(t['path']).stem:t['sha'] for t in tree['tree'] if re.fullmatch(r'data/poses/real/\d{3}_\d{3}_\d{3}\.npy',t['path'])}
+          assert len(blobs)==3200
+          d=pathlib.Path('pose_panel');d.mkdir()
+          (d/'git_manifest.json').write_text(json.dumps({'commit':rev,'blobs':blobs},sort_keys=True))
+          ids=[f'{c:03}_{s:03}_{r:03}' for s in (9,10) for c in range(1,65) for r in range(1,6)]
+          def fetch(i):
+              try:
+                  b=get('https://raw.githubusercontent.com/'+repo+'/'+rev+'/data/poses/real/'+i+'.npy')
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blobs[i]
+                  (d/(i+'.npy')).write_bytes(b)
+                  return i,None
+              except Exception as e:return i,str(e)
+          with cf.ThreadPoolExecutor(max_workers=12) as ex:result=dict(ex.map(fetch,ids))
+          (d/'retrieval.json').write_text(json.dumps(result))
+          print('Verified',sum(x is None for x in result.values()),'of',len(ids))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-pose-panel-640
+          path: pose_panel/
+          retention-days: 1
+  rgb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download public LSA64-WOODS image sequences
+        run: |
+          pip -q install gdown==5.2.0
+          timeout 160s gdown 1YwwSg8Dt178ySp3ht_BLJwl5j5s_IU1m -O lsa64.zip
+          python - <<'PY'
+          import hashlib,json,zipfile,pathlib,re
+          archive=pathlib.Path('lsa64.zip')
+          classes=(2,12,16,22,31,36,56,59)
+          ids=[f'{c:03}_{s:03}_{r:03}' for s in (9,10) for c in classes for r in (3,4)]
+          d=pathlib.Path('rgb_panel');d.mkdir(); found={i:[] for i in ids}
+          with zipfile.ZipFile(archive) as z:
+              for name in z.namelist():
+                  m=re.search(r'(?:^|/)(\d{3})/(\d{3})/(\d{3})/(frame_\d+\.jpg)$',name)
+                  if not m:continue
+                  s,c,r,frame=m.groups();ident=f'{c}_{s}_{r}'
+                  if ident not in found:continue
+                  b=z.read(name);p=d/ident;p.mkdir(exist_ok=True)
+                  (p/frame).write_bytes(b)
+                  found[ident].append({'frame':frame,'sha256':hashlib.sha256(b).hexdigest(),'member':name})
+          manifest={'source':'LSA64-WOODS; official LSA64-derived 224x224 image sequences, 20 frames; not original RGB videos','source_url':'https://woods-benchmarks.github.io/lsa64.html','license':'CC BY-NC-SA 4.0','citation':'Ronchetti et al., LSA64: An Argentinian Sign Language Dataset, CACIC 2016; Gagnon-Audet, LSA64-WOODS, 2021','panel':found}
+          (d/'manifest.json').write_text(json.dumps(manifest))
+          print('Complete clips:',sum(len(x)==20 for x in found.values()),'of',len(ids))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-rgb-woods-panel
+          path: rgb_panel/
+          retention-days: 1
