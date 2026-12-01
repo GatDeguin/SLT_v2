@@ -1,0 +1,59 @@
+name: LSA64 independent development pose panel
+on:
+  push:
+    branches: [lsa64-train-signers-1-8-20261201]
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download and validate public development poses
+        run: |
+          pip -q install numpy==1.26.4
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request as u, hashlib, json, pathlib, re, io, time, numpy as np
+          rev='3d96957e4931dede612558a0712c47e7f507357a'
+          repo='Iann7/LSA64DNN'
+          def get(url):
+              req=u.Request(url,headers={'User-Agent':'LSA64-research'})
+              for n in range(3):
+                  try:
+                      with u.urlopen(req,timeout=20) as r:return r.read()
+                  except Exception:
+                      if n==2:raise
+                      time.sleep(n+1)
+          tree=json.loads(get('https://api.github.com/repos/'+repo+'/git/trees/'+rev+'?recursive=1'))
+          assert not tree.get('truncated',True)
+          blobs={pathlib.Path(t['path']).stem:t['sha'] for t in tree['tree'] if re.fullmatch(r'data/poses/real/\d{3}_\d{3}_\d{3}\.npy',t['path'])}
+          assert len(blobs)==3200
+          ids=[f'{c:03}_{s:03}_{r:03}' for s in range(1,9) for c in range(1,65) for r in range(1,6)]
+          def fetch(i):
+              try:
+                  b=get('https://raw.githubusercontent.com/'+repo+'/'+rev+'/data/poses/real/'+i+'.npy')
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blobs[i]
+                  a=np.load(io.BytesIO(b),allow_pickle=False)
+                  assert a.ndim==2 and a.shape[1]==225 and len(a)>0 and np.isfinite(a).all()
+                  z=a.reshape(-1,75,3)[:,:,:2]
+                  # Retain exactly 48 uniformly sampled frames and all body/hand points, masks via source zero sentinel.
+                  ix=np.linspace(0,len(z)-1,48).astype(int)
+                  q=np.round(z[ix]*8192).astype(np.int32)
+                  assert np.max(np.abs(q))<32768
+                  return i,q.astype(np.int16),len(z),None
+              except Exception as e:return i,None,0,str(e)
+          d=pathlib.Path('development');d.mkdir(); 
+          with cf.ThreadPoolExecutor(max_workers=20) as ex:rows=list(ex.map(fetch,ids))
+          good=[(i,q,n) for i,q,n,e in rows if e is None]
+          np.savez_compressed(d/'dev_xy48_q8192.npz',ids=np.array([i for i,q,n in good]),xy=np.stack([q for i,q,n in good]),frames=np.array([n for i,q,n in good]))
+          (d/'manifest.json').write_text(json.dumps({'source':'https://github.com/Iann7/LSA64DNN','revision':rev,'split':{'train':[1,2,3,4,5,6],'development':[7,8],'excluded':[9,10]},'quantization':8192,'frames':48,'git_blobs':{i:blobs[i] for i in ids},'retrieval_errors':{i:e for i,q,n,e in rows if e is not None}},sort_keys=True))
+          print('Verified',len(good),'of',len(ids),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lsa64-development-2560
+          path: development/
+          retention-days: 1
